@@ -88,6 +88,7 @@ class Config:
     # DRY_RUN=1 deliberately suppresses Telegram and PAPER actions.
     # Default to the requested PAPER notification mode; existing Render settings override it.
     dry_run: bool = os.getenv('DRY_RUN', '0') == '1'
+    paper_without_telegram: bool = os.getenv('PAPER_WITHOUT_TELEGRAM', '0') == '1'
     paper_bar_tf: str = os.getenv('PAPER_BAR_TF', '1m')
 
     def validate(self):
@@ -1203,6 +1204,9 @@ def telegram(cfg,text):
 
 
 def notify(cfg,text,label):
+    if cfg.paper_enabled and cfg.paper_without_telegram and (not cfg.token or not cfg.chat_id):
+        LOG.warning('TELEGRAM_UNCONFIGURED label=%s PAPER_LOG_ONLY message=%s',label,text.replace('\n',' | '))
+        return False
     try:
         telegram(cfg,text)
         LOG.info('TELEGRAM_OK label=%s',label)
@@ -1396,11 +1400,13 @@ def once(cfg,market,db,symbol):
     db.execute('INSERT INTO alerts (id,created,symbol,side,strategy,entry,stop,target,score,state,message) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         (alert_id,now,symbol,s['side'],s['strategy'],s['entry'],s['stop'],s['target'],s['score'],'pending',msg))
     db.commit()
-    paper_open(db,alert_id,symbol,s,z,now,cfg)
+    opened=paper_open(db,alert_id,symbol,s,z,now,cfg)
+    LOG.info('PAPER_ENTRY_RESULT id=%s opened=%s %s',alert_id,opened,msg.replace('\n',' | '))
+    log_only=cfg.paper_enabled and cfg.paper_without_telegram and (not cfg.token or not cfg.chat_id)
     ok=notify(cfg,msg,'signal')
-    db.execute('UPDATE alerts SET state=?,sent=? WHERE id=?',('sent' if ok else 'uncertain',int(ok),alert_id))
+    db.execute('UPDATE alerts SET state=?,sent=? WHERE id=?',('sent' if ok else 'log_only' if log_only else 'uncertain',int(ok),alert_id))
     db.commit()
-    return 'SENT' if ok else 'SEND_FAILED'
+    return 'SENT' if ok else 'PAPER_LOG_ONLY' if log_only else 'SEND_FAILED'
 
 
 RUNNING=True
@@ -1417,14 +1423,14 @@ def main():
     LOG.info('TELEGRAM_CONFIG bot_token_present=%s chat_id=%s dry_run=%s paper_trading=%s',
         bool(cfg.token),cfg.chat_id,cfg.dry_run,cfg.paper_enabled)
     if cfg.db_path.startswith('/tmp/'):
-        LOG.warning('DB_PATH is under /tmp: without persistent storage, a Render restart can lose PAPER trade records; replay cannot restore unknown positions')
+        LOG.warning('V10_DB_PATH is under /tmp: without persistent storage, a Render restart can lose PAPER trade records; replay cannot restore unknown positions')
     if cfg.dry_run:
         LOG.warning('DRY_RUN=1: Telegram повідомлення і PAPER-відкриття вимкнені. '
                     'Для повідомлень і тестових PAPER-угод: DRY_RUN=0, PAPER_TRADING=1.')
-    elif not cfg.token:
-        raise RuntimeError('BOT_TOKEN відсутній. Додай токен Telegram-бота V9 у Render → Environment.')
-    elif not cfg.chat_id:
-        raise RuntimeError('CHAT_ID відсутній. Додай ID нової групи Signal у Render → Environment.')
+    elif not cfg.token or not cfg.chat_id:
+        if not (cfg.paper_enabled and cfg.paper_without_telegram):
+            raise RuntimeError('Telegram BOT_TOKEN/CHAT_ID відсутній. Перевір Render → Environment.')
+        LOG.warning('PAPER_LOG_ONLY: Telegram credentials unavailable; simulated trading continues with local logs')
     for sig in (signal.SIGTERM,signal.SIGINT):
         signal.signal(sig,stop_handler)
     db_existed=Path(cfg.db_path).exists()
@@ -1441,13 +1447,15 @@ def main():
         VERSION,','.join(symbols),cfg.interval,cfg.db_path,cfg.event_risk)
     startup_ok=cfg.dry_run or notify(cfg,f'✅ BTC Signal V{VERSION} ЗАПУЩЕНО\n'
         f'Моніторинг: {", ".join(symbols)}; кожні {cfg.interval} секунд.\n'
-        f'Тестові сигнали + paper trading: {"УВІМКНЕНО" if cfg.paper_enabled else "ВИМКНЕНО"}. Реальні ордери ВИМКНЕНІ.\n'
+        f'Тестові сигнали + paper trading: {"УВІМКНЕНО" if cfg.paper_enabled and not cfg.dry_run else "ВИМКНЕНО"}. Реальні ордери ВИМКНЕНІ.\n'
         f'Новини/геополітика: {cfg.event_risk} (ручний статус, НЕ автоматична перевірка).', 'startup')
     if not startup_ok:
-        raise RuntimeError('Стартове Telegram-повідомлення не підтверджено. Перевір BOT_TOKEN/CHAT_ID і Render Logs.')
+        if not (cfg.paper_enabled and cfg.paper_without_telegram):
+            raise RuntimeError('Стартове Telegram-повідомлення не підтверджено. Перевір BOT_TOKEN/CHAT_ID і Render Logs.')
+        LOG.warning('PAPER_LOG_ONLY: startup Telegram delivery not confirmed; continuing PAPER only')
     if db_report['newly_created'] and db_report['trades']==0 and not cfg.dry_run:
         notify(cfg,'⚠️ V9: створена НОВА ПОРОЖНЯ база PAPER. Старі угоди та ризик-історія НЕ відновлені. '
-               'Перевір DB_PATH і постійний диск Render. Не роби висновків про PnL із нової порожньої бази.','database_empty')
+               'Перевір V10_DB_PATH і постійний диск Render. Не роби висновків про PnL із нової порожньої бази.','database_empty')
     if db_report['ephemeral_location'] and not cfg.dry_run:
         notify(cfg,'⚠️ V9: SQLite лежить у тимчасовій папці. Після оновлення Render історія може зникнути. '
                'ENV автоматично не змінено.','database_ephemeral')
