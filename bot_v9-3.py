@@ -26,7 +26,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-VERSION = '9.3.6-PAPER-RISK-AUDIT'
+VERSION = '10.0-RESEARCH-PAPER'
 API = 'https://api.bitget.com'
 TF = {'1m': 60, '5m': 300, '15m': 900, '1H': 3600, '4H': 14400, '1D': 86400}
 PAPER_REPLAY_CHUNK_MINUTES = 180
@@ -60,7 +60,7 @@ class Config:
     max_daily_alerts: int = env_int('MAX_DAILY_ALERTS', 6)
     max_weekly_alerts: int = 10  # PAPER research cap, no ENV changes
     heartbeat_hours: int = env_int('HEARTBEAT_HOURS', 6)
-    db_path: str = os.getenv('DB_PATH', '/tmp/btc_signal_v9.sqlite3')
+    db_path: str = os.getenv('V10_DB_PATH', '/tmp/btc_signal_v10_research.sqlite3')
     token: str = (os.getenv('BOT_TOKEN') or os.getenv('TELEGRAM_BOT_TOKEN') or '').strip()
     chat_id: str = (os.getenv('CHAT_ID') or os.getenv('TELEGRAM_CHAT_ID') or DEFAULT_CHAT_ID).strip()
     # unknown means there is NO live news monitoring. Don't claim otherwise.
@@ -697,16 +697,28 @@ def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, ra
         structure,smc_reason=smc_gate(raw_rows['5m'],raw_rows['15m'],sign,setup_kind,f5,f15)
         if structure is None:
             rejected.append(f'{side}:{smc_reason}'); continue
+        # Research hypothesis: a high correlated trend/tape score cannot
+        # compensate for weak participation or directional exhaustion.
+        if f15['volratio'] < 1.0 or f5['volratio'] < 1.0:
+            rejected.append(f'{side}:V10_WEAK_PARTICIPATION'); continue
+        if (sign==1 and f15['rsi']>=70) or (sign==-1 and f15['rsi']<=30):
+            rejected.append(f'{side}:V10_DIRECTIONAL_EXHAUSTION'); continue
+        if structure['bias_5m']!=sign or structure['bias_15m']!=sign:
+            rejected.append(f'{side}:V10_STRUCTURE_NOT_ALIGNED'); continue
+        # Group correlated tape/depth evidence instead of adding four
+        # independent bonuses; score remains a heuristic, not probability.
         score=52 if trend else 48; why=[strategy,'SMC 5m/15m']
         if trend: score+=10;why.append('1H+4H')
         if daily_bias==sign: score+=4;why.append('1D тренд')
         if sign*(f15['price']-f15['ema200'])>0: score+=3;why.append('EMA200')
         if sign*f15['macd_hist']>0: score+=3;why.append('MACD')
         if f15['volratio']>=1.15: score+=8;why.append('обсяг')
-        if sign*spot_book['imbalance']>.08: score+=7;why.append('спот-стакан')
-        if sign*fut_book['imbalance']>.08: score+=5;why.append('фʼючерсний стакан')
-        if spot_tape and sign*spot_tape['delta']>.12: score+=10;why.append('спот-принти')
-        if fut_tape and sign*fut_tape['delta']>.12: score+=5;why.append('фʼючерсні принти')
+        depth_points=0; tape_points=0
+        if sign*spot_book['imbalance']>.08: depth_points+=7;why.append('спот-стакан')
+        if sign*fut_book['imbalance']>.08: depth_points+=5;why.append('фʼючерсний стакан')
+        if spot_tape and sign*spot_tape['delta']>.12: tape_points+=10;why.append('спот-принти')
+        if fut_tape and sign*fut_tape['delta']>.12: tape_points+=5;why.append('фʼючерсні принти')
+        score+=min(depth_points,7)+min(tape_points,10)
         if oi_delta is not None and oi_delta>.01 and trend: score+=3;why.append('OI 1г зростає')
         if fund is not None and sign*fund>.0008: score-=8;why.append('перегрітий funding')
         if (sign==1 and f15['rsi']>76) or (sign==-1 and f15['rsi']<24): score-=12
