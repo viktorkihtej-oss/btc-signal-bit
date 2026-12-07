@@ -16,6 +16,7 @@ import os
 import signal
 import sqlite3
 import statistics
+from collections import Counter
 import sys
 import time
 from dataclasses import dataclass
@@ -1089,6 +1090,25 @@ def paper_stats(db,symbol,version=VERSION):
     return {'n':n,'winrate':(100*w/n if n else 0),'pnl':pnl,'avg_r':avg_r,'pf':pf}
 
 
+def heartbeat_gate_summary(db, symbol, since):
+    """Count persisted audit records, not unique opportunities or filled trades."""
+    counts=Counter()
+    for side, code, detail in db.execute(
+            'SELECT side,reason,detail FROM scan_audit WHERE symbol=? AND created>=?',
+            (symbol,since)):
+        if code.startswith('REJECT_'):
+            try:
+                why=json.loads(detail).get('why') or code
+            except (ValueError, TypeError, AttributeError):
+                why=code
+            # Keep low-score buckets visible without grouping them as wins/losses.
+            label=why
+        else:
+            label=code
+        counts[(side,label)]+=1
+    return counts
+
+
 def state_get(db,key,default=None):
     row=db.execute('SELECT value FROM events WHERE key=?',(key,)).fetchone()
     return row[0] if row else default
@@ -1460,12 +1480,16 @@ def main():
         notify(cfg,'⚠️ V9: SQLite лежить у тимчасовій папці. Після оновлення Render історія може зникнути. '
                'ENV автоматично не змінено.','database_ephemeral')
     last_heartbeat=time.monotonic(); last_error_alert=0.0; failures=0
+    audit_window_start=int(time.time())
+    cycle_results=Counter()
     while RUNNING:
         started=time.monotonic()
         for symbol in symbols:
             try:
                 result=once(cfg,market,db,symbol)
                 LOG.info('RESULT %s %s',symbol,result)
+                if symbol=='BTCUSDT':
+                    cycle_results[result]+=1
                 failures=0
             except Exception as exc:
                 failures+=1
@@ -1484,10 +1508,24 @@ def main():
             last_ok=state_get(db,'last_complete_scan:BTCUSDT','unknown')
             age=(int(time.time())-int(last_ok)) if last_ok!='unknown' else -1
             age_text=(str(age)+'s' if age>=0 else 'none')
+            st=paper_stats(db,'BTCUSDT')
+            total=paper_stats(db,'BTCUSDT',version=None)
+            gates=heartbeat_gate_summary(db,'BTCUSDT',audit_window_start)
+            top='; '.join(f'{side}:{why}={count}' for (side,why),count in gates.most_common(5)) or 'none'
+            cycles='; '.join(f'{key}={val}' for key,val in cycle_results.most_common()) or 'none'
+            LOG.info('HEARTBEAT_AUDIT BTCUSDT since=%s cycles=%s gates=%s min_score=%s paper=%s cumulative=%s',
+                     audit_window_start,dict(cycle_results),[(side,why,n) for (side,why),n in gates.most_common()],
+                     cfg.min_score,st,total)
             notify(cfg,f'💓 BTC Signal V{VERSION} процес активний. Останній цикл: '
                        f'{datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}. '
-                       f'Помилки підряд: {failures}. Останнє успішне сканування: {age_text} тому. Це не торговий сигнал.','heartbeat')
+                       f'Помилки підряд: {failures}. Останнє успішне сканування: {age_text} тому.\n'
+                       f'PAPER: {st["n"]} угод | PnL {st["pnl"]:+.2f} USDT | Win {st["winrate"]:.1f}%\n'
+                       f'Всі версії в поточній БД: {total["n"]} угод | PnL {total["pnl"]:+.2f} USDT\n'
+                       f'Цикли BTC: {cycles}\nMIN_SCORE={cfg.min_score}; топ audit-записів: {top}\n'
+                       'Це не торговий сигнал.','heartbeat')
             last_heartbeat=time.monotonic()
+            audit_window_start=int(time.time())
+            cycle_results.clear()
         while RUNNING and time.monotonic()-started<cfg.interval:
             time.sleep(min(1,max(.1,cfg.interval-(time.monotonic()-started))))
     if webhook: webhook.shutdown()
