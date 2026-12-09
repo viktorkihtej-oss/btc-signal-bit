@@ -697,6 +697,34 @@ def range_sweep_research(rows, sign, atr_value):
     return None
 
 
+def candle_split_research(rows, sign):
+    """Original H1/H4 two-candle continuation hypothesis, not a copy of hidden rules."""
+    if len(rows)<2:
+        return None
+    first,second=rows[-2:]
+    span=second['h']-second['l']
+    if span<=0 or sign*(second['c']-second['o'])<=0:
+        return None
+    close_position=(second['c']-second['l'])/span if sign==1 else (second['h']-second['c'])/span
+    if close_position<.75 or sign*(second['c']-(first['h'] if sign==1 else first['l']))<=0:
+        return None
+    extreme=second['h'] if sign==1 else second['l']
+    entry1=extreme-sign*.382*span
+    entry2=extreme-sign*.5*span
+    stop=(min(first['l'],second['l']) if sign==1 else max(first['h'],second['h']))-sign*.05*span
+    avg=(entry1+entry2)/2
+    risk=sign*(avg-stop)
+    if risk<=0 or min(entry1,entry2,stop)<=0:
+        return None
+    target=avg+sign*2*risk
+    if target<=0:
+        return None
+    return {'bar':second['t'],'close_position':round(close_position,4),
+            'entry1':round(entry1,4),'entry2':round(entry2,4),'stop':round(stop,4),
+            'target':round(target,4),'qty_each_per_gross_risk_unit':round(1/(2*risk),10),
+            'model':'LIMITS_SHADOW_ONLY','costs':'not_included'}
+
+
 def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, raw_rows=None, rejection_audit=None):
     f5,f15,f1,f4,fd=[m[k] for k in ('5m','15m','1H','4H','1D')]
     mode=regime(f1,f4)
@@ -1386,8 +1414,15 @@ def once(cfg,market,db,symbol):
                 candidate.update(flow_confirmed=bool(flow_gate(sign,spot,fut,spot_tape,fut_tape)),
                                  funding=funding,bid=fut.get('bid'),ask=fut.get('ask'))
                 audit_scan(db,symbol,m['5m']['last']['t'],now,side,
-                           'RESEARCH_RANGE_SWEEP_CHOCH',json.dumps(candidate,ensure_ascii=False))
+                           'RESEARCH_RANGE_SWEEP_CHOCH',json.dumps(candidate,ensure_ascii=False,separators=(',',':')))
                 LOG.info('RESEARCH_RANGE_SWEEP_CHOCH %s %s %s',symbol,side,candidate)
+    for tf in ('1H','4H'):
+        for side,sign in [('LONG',1),('SHORT',-1)]:
+            candidate=candle_split_research(rows[tf],sign)
+            if candidate:
+                code='RESEARCH_CANDLE_SPLIT_'+tf
+                audit_scan(db,symbol,candidate['bar'],now,side,code,
+                           json.dumps(candidate,separators=(',',':')))
     rejected_sides=[]
     s,why=propose(m,spot,fut,spot_tape,fut_tape,funding,oi_delta,cfg,rows,
                   rejection_audit=rejected_sides)
