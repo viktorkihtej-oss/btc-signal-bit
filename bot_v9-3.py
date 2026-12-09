@@ -662,6 +662,41 @@ def regime(f1,f4):
     return 'RANGE'
 
 
+def range_sweep_research(rows, sign, atr_value):
+    """Closed-candle range sweep + micro CHoCH proxy; audit only, not an entry."""
+    if len(rows)<24 or atr_value<=0:
+        return None
+    prior=rows[-24:-4]
+    lo=min(b['l'] for b in prior); hi=max(b['h'] for b in prior)
+    if hi-lo<2*atr_value:
+        return None
+    # Sweep must precede a separate, already closed confirmation candle.
+    for idx in (-3,-2):
+        sweep=rows[idx]; confirm=rows[-1]
+        if sign==1:
+            swept=sweep['l']<lo and sweep['c']>lo
+            level=max(b['h'] for b in rows[idx-3:idx])
+            confirmed=confirm['c']>level and confirm['c']>confirm['o']
+            pivot=sweep['l']
+        else:
+            swept=sweep['h']>hi and sweep['c']<hi
+            level=min(b['l'] for b in rows[idx-3:idx])
+            confirmed=confirm['c']<level and confirm['c']<confirm['o']
+            pivot=sweep['h']
+        if not (swept and confirmed):
+            continue
+        entry=confirm['c']; stop=pivot-sign*.2*atr_value
+        distance=sign*(entry-stop)
+        target=hi if sign==1 else lo
+        if distance>0 and sign*(target-entry)>0:
+            return {'sweep_t':sweep['t'],'confirm_t':confirm['t'],'entry_ref':entry,
+                    'stop_ref':stop,'target_ref':target,
+                    'gross_rr':round(sign*(target-entry)/distance,3),
+                    'range_low':lo,'range_high':hi,'structure_level':level,
+                    'model':'SHADOW_ONLY_RANGE_SWEEP_CHOCH'}
+    return None
+
+
 def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, raw_rows=None, rejection_audit=None):
     f5,f15,f1,f4,fd=[m[k] for k in ('5m','15m','1H','4H','1D')]
     mode=regime(f1,f4)
@@ -1344,6 +1379,15 @@ def once(cfg,market,db,symbol):
         fut_tape['delta'] if fut_tape else None))
     db.execute('DELETE FROM observations WHERE ts<?',(now-7*86400,))
     db.commit()
+    if regime(m['1H'],m['4H'])=='RANGE':
+        for side,sign in [('LONG',1),('SHORT',-1)]:
+            candidate=range_sweep_research(rows['5m'],sign,m['5m']['atr'])
+            if candidate:
+                candidate.update(flow_confirmed=bool(flow_gate(sign,spot,fut,spot_tape,fut_tape)),
+                                 funding=funding,bid=fut.get('bid'),ask=fut.get('ask'))
+                audit_scan(db,symbol,m['5m']['last']['t'],now,side,
+                           'RESEARCH_RANGE_SWEEP_CHOCH',json.dumps(candidate,ensure_ascii=False))
+                LOG.info('RESEARCH_RANGE_SWEEP_CHOCH %s %s %s',symbol,side,candidate)
     rejected_sides=[]
     s,why=propose(m,spot,fut,spot_tape,fut_tape,funding,oi_delta,cfg,rows,
                   rejection_audit=rejected_sides)
