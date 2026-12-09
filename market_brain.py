@@ -122,6 +122,12 @@ def replay(bars, fee=.0006, slippage_bps=3, hold=12, min_stop_bps=50):
 def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, hold=12, min_stop_bps=50):
     """Optional audit only. Logs a rolling sample, never sends a trade or blocks existing entries."""
     try:
+        if not _last_report.get('self_test_passed'):
+            self_test()
+            from market_brain_v2 import self_test as v2_self_test
+            v2_self_test()
+            _last_report['self_test_passed'] = True
+            log.info('MARKET_BRAIN_SELF_TEST PASSED V1 V2')
         bars = bars_from(rows,period_ms,now_ms)
         key = (symbol,tf)
         if _last_report.get(key) == bars[-1][0]: return
