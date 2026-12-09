@@ -1323,7 +1323,7 @@ def once(cfg,market,db,symbol):
             rows[tf] = market.candles(symbol,tf)
         except MarketError as exc:
             raise MarketError(f'CANDLES[{symbol}/{tf}] {exc}') from exc
-    if os.getenv('MARKET_BRAIN_AUDIT', '0') == '1':
+    if os.getenv('MARKET_BRAIN_AUDIT', '1') == '1':
         for tf, hold in (('15m', 16), ('1H', 24)):
             log_research(LOG, symbol, tf, rows[tf], TF[tf]*1000, int(time.time()*1000),
                          cfg.fee_rate_side, cfg.slippage_bps_side, hold=hold)
