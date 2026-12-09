@@ -129,6 +129,12 @@ def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, ho
         result = replay(bars,fee,slippage_bps,hold,min_stop_bps)
         log.info('MARKET_BRAIN_V1 PAPER_REPLAY_ONLY symbol=%s tf=%s from_ms=%s to_ms=%s bars=%s candidates=%s fee_side=%s slippage_bps_side=%s hold=%s min_stop_bps=%s funding=NOT_MODELED results=%s',
                  symbol,tf,bars[0][0],bars[-1][0],len(bars),setups,fee,slippage_bps,hold,min_stop_bps,result)
+        # Lazy import preserves standalone V1 self-tests and avoids import cycle.
+        from market_brain_v2 import evaluate
+        v2 = evaluate(bars, fee, slippage_bps, hold, min_stop_bps)
+        log.info('MARKET_BRAIN_V2 HOLDOUT_ONLY symbol=%s tf=%s bars=%s split_ms=%s train_cohorts=%s test_cohorts=%s selected=%s validation=%s funding=NOT_MODELED status=NO_AUTO_ENABLE',
+                 symbol, tf, v2['bars'], v2['split_ms'], v2['train_cohorts'], v2['test_cohorts'],
+                 v2['selected_train_only'], v2['validation_candidates'])
         _last_report[key] = bars[-1][0]
     except Exception as exc:
         log.warning('MARKET_BRAIN_V1_SKIP symbol=%s tf=%s reason=%s',symbol,tf,type(exc).__name__)
