@@ -9,6 +9,36 @@ MODELS = ('breakout', 'sweep', 'trend_pullback')
 EXITS = {'single_2R': ((2.0, 1.0),),
          'partial_1_2_3R': ((1.0, .33), (2.0, .33), (3.0, .34))}
 _last_report = {}
+RESEARCH_MAX_BARS = 4096
+_research_history = {}
+
+def merge_research_bars(previous, fresh, period_ms, limit=RESEARCH_MAX_BARS):
+    """Keep only a bounded contiguous closed-bar history; reset on revisions/gaps."""
+    if not previous:
+        return fresh[-limit:], 'initial'
+    old = {b[0]: b for b in previous}
+    if any(b[0] in old and old[b[0]] != b for b in fresh):
+        return fresh[-limit:], 'revision_reset'
+    if fresh[0][0] > previous[-1][0] + period_ms or fresh[-1][0] < previous[-1][0]:
+        return fresh[-limit:], 'gap_or_backward_reset'
+    old.update((b[0], b) for b in fresh)
+    merged = [old[t] for t in sorted(old)][-limit:]
+    if any(b[0]-a[0] != period_ms for a,b in zip(merged,merged[1:])):
+        return fresh[-limit:], 'gap_reset'
+    return merged, 'extended' if merged[-1][0] > previous[-1][0] else 'unchanged'
+
+def test_research_cache():
+    bars = [(i*60_000,100,101,99,100) for i in range(120)]
+    assert merge_research_bars([],bars[:60],60_000)[1]=='initial'
+    assert merge_research_bars(bars[:60],bars[30:90],60_000)==(bars[:90],'extended')
+    assert merge_research_bars(bars[:60],bars[60:90],60_000)==(bars[:90],'extended')
+    assert merge_research_bars(bars[:60],bars[30:60],60_000)==(bars[:60],'unchanged')
+    assert merge_research_bars(bars[:60],bars[61:90],60_000)==(bars[61:90],'gap_or_backward_reset')
+    revised = [(bars[59][0],100,102,99,100)]+bars[60:90]
+    assert merge_research_bars(bars[:60],revised,60_000)==(revised,'revision_reset')
+    assert merge_research_bars(bars[:60],bars[30:90],60_000,limit=40)==(bars[50:90],'extended')
+    assert merge_research_bars(bars[:90],bars[:60],60_000)==(bars[:60],'gap_or_backward_reset')
+
 
 def bars_from(rows, period_ms, now_ms):
     """Accept existing bot OHLCV dicts or (timestamp, O,H,L,C) tuples."""
@@ -130,14 +160,17 @@ def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, ho
             log.info('MARKET_BRAIN_SELF_TEST PASSED V1 V2')
         bars = bars_from(rows,period_ms,now_ms)
         key = (symbol,tf)
-        if _last_report.get(key) == bars[-1][0]: return
+        history, cache_state = merge_research_bars(_research_history.get(key, []), bars, period_ms)
+        _research_history[key] = history
+        if _last_report.get(key) == bars[-1][0] and cache_state == 'unchanged': return
+        log.info('MARKET_BRAIN_HISTORY symbol=%s tf=%s fresh_bars=%s history_bars=%s from_ms=%s to_ms=%s state=%s storage=PROCESS_MEMORY', symbol, tf, len(bars), len(history), history[0][0], history[-1][0], cache_state)
         setups,_ = candidates(bars)
         result = replay(bars,fee,slippage_bps,hold,min_stop_bps)
         log.info('MARKET_BRAIN_V1 PAPER_REPLAY_ONLY symbol=%s tf=%s from_ms=%s to_ms=%s bars=%s candidates=%s fee_side=%s slippage_bps_side=%s hold=%s min_stop_bps=%s funding=NOT_MODELED results=%s',
                  symbol,tf,bars[0][0],bars[-1][0],len(bars),setups,fee,slippage_bps,hold,min_stop_bps,result)
         # Lazy import preserves standalone V1 self-tests and avoids import cycle.
         from market_brain_v2 import evaluate
-        v2 = evaluate(bars, fee, slippage_bps, hold, min_stop_bps)
+        v2 = evaluate(history, fee, slippage_bps, hold, min_stop_bps)
         log.info('MARKET_BRAIN_V2 HOLDOUT_ONLY symbol=%s tf=%s bars=%s split_ms=%s train_cohorts=%s test_cohorts=%s selected=%s validation=%s funding=NOT_MODELED status=NO_AUTO_ENABLE',
                  symbol, tf, v2['bars'], v2['split_ms'], v2['train_cohorts'], v2['test_cohorts'],
                  v2['selected_train_only'], v2['validation_candidates'])
@@ -146,6 +179,7 @@ def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, ho
         log.warning('MARKET_BRAIN_V1_SKIP symbol=%s tf=%s reason=%s',symbol,tf,type(exc).__name__)
 
 def self_test():
+    test_research_cache()
     assert abs(simulate([(0,100,104,99,103)],1,2,EXITS['single_2R'],0,0)-2)<1e-9
     assert simulate([(0,100,105,97,104)],1,2,EXITS['single_2R'],0,0)==-1
     assert simulate([(0,100,101,99,100),(1,95,96,94,95)],1,2,EXITS['single_2R'],0,0)==-2.5
