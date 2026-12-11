@@ -28,7 +28,7 @@ from market_brain import log_research
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-VERSION = '10.0-RESEARCH-PAPER'
+VERSION = '10.1-RESEARCH-PAPER'
 API = 'https://api.bitget.com'
 TF = {'1m': 60, '5m': 300, '15m': 900, '1H': 3600, '4H': 14400, '1D': 86400}
 PAPER_REPLAY_CHUNK_MINUTES = 180
@@ -626,6 +626,23 @@ def flow_gate(sign, spot_book, fut_book, spot_tape, fut_tape):
     return True
 
 
+def futures_short_research_gate(sign, spot_book, fut_book, spot_tape, fut_tape):
+    """Experimental SHORT-only gate. Both tapes must still be available.
+    Futures sellers must confirm; moderate opposite spot tape may be tolerated.
+    Strong spot opposition and adverse futures depth remain vetoes.
+    Never used by the primary PAPER execution path.
+    """
+    if sign != -1:
+        return flow_gate(sign, spot_book, fut_book, spot_tape, fut_tape)
+    if spot_tape is None or fut_tape is None:
+        return False
+    spot = sign * spot_tape['delta']
+    fut = sign * fut_tape['delta']
+    return (fut >= .12 and spot >= -.30
+            and sign * fut_book['imbalance'] >= -.22
+            and not (spot < -.18 and sign * spot_book['imbalance'] < -.15))
+
+
 def entry_quality_flags(s, spot_tape, fut_tape):
     """Auditable trade quality flags; no inference from future data."""
     sign=1 if s['side']=='LONG' else -1
@@ -663,7 +680,7 @@ def regime(f1,f4):
     return 'RANGE'
 
 
-def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, raw_rows=None, rejection_audit=None):
+def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, raw_rows=None, rejection_audit=None, research_short=False):
     f5,f15,f1,f4,fd=[m[k] for k in ('5m','15m','1H','4H','1D')]
     mode=regime(f1,f4)
     daily_bias=(1 if fd['price']>fd['ema50'] and fd['ema20']>fd['ema50'] else
@@ -685,7 +702,8 @@ def propose(m, spot_book, fut_book, spot_tape, fut_tape, fund, oi_delta, cfg, ra
         # Do not fade a range until its edge is independently validated.
         if not trend:
             rejected.append(f'{side}:REGIME_{mode}'); continue
-        if not flow_gate(sign,spot_book,fut_book,spot_tape,fut_tape):
+        gate = futures_short_research_gate if research_short else flow_gate
+        if not gate(sign,spot_book,fut_book,spot_tape,fut_tape):
             rejected.append(f'{side}:FLOW_NOT_CONFIRMED'); continue
         aligned5=sign*(f5['ema20']-f5['ema50'])>0
         if not aligned5:
@@ -1281,10 +1299,90 @@ def fetch_optional(fn,label):
         return None
 
 
+def flow_shadow_cycle(cfg, primary_db, symbol, bars, m, rows, spot, fut,
+                      spot_tape, fut_tape, funding, oi_delta, live, rejected):
+    """Isolated virtual portfolio; never mutates primary trades or sends alerts.
+    Reuse verified 1m exit logic and conservative cost/risk sizing.
+    Only investigate baseline SHORT flow vetoes. No automatic promotion.
+    """
+    if not cfg.paper_enabled or cfg.dry_run or os.getenv('FLOW_SHORT_SHADOW', '1') != '1':
+        return
+    shadow = None
+    try:
+        shadow = database(cfg.db_path + '.flow_shadow')
+        now = int(time.time())
+        closed, problems = paper_update_bars(shadow, symbol, bars, now, cfg)
+        for tid, side, reason, pnl, rr in closed:
+            LOG.info('FLOW_SHADOW_EXIT symbol=%s id=%s side=%s reason=%s pnl=%.4f R=%.4f funding=NOT_MODELED stats=%s',
+                     symbol, tid, side, reason, pnl, rr, paper_stats(shadow, symbol, version=None))
+        if problems:
+            # Never invent an exit for missing history or an ambiguous entry minute.
+            # Retain the record, but exclude it from closed-trade PnL.
+            for problem in problems:
+                prefix = problem.split(':', 1)[0]
+                matches = shadow.execute("SELECT id FROM paper_trades WHERE symbol=? AND status='OPEN' AND substr(id,1,8)=?",
+                                         (symbol, prefix)).fetchall()
+                if len(matches) == 1:
+                    shadow.execute("UPDATE paper_trades SET status='UNVERIFIED',exit_reason=? WHERE id=?",
+                                   (problem[:160], matches[0][0]))
+                LOG.warning('FLOW_SHADOW_UNVERIFIED symbol=%s reason=%s', symbol, problem)
+            shadow.commit()
+            return
+        if 'SHORT:FLOW_NOT_CONFIRMED' not in rejected:
+            return
+        alternative_rejected = []
+        candidate, why = propose(m, spot, fut, spot_tape, fut_tape, funding, oi_delta,
+                                 cfg, rows, rejection_audit=alternative_rejected, research_short=True)
+        if not candidate or candidate['side'] != 'SHORT':
+            LOG.info('FLOW_SHADOW_REJECT symbol=%s gates=%s spot_delta=%s fut_delta=%s',
+                     symbol, alternative_rejected, spot_tape.get('delta') if spot_tape else None,
+                     fut_tape.get('delta') if fut_tape else None)
+            return
+        candidate['smc_shadow'] = smc_snapshot(rows['1H'], rows['4H'], 'SHORT')
+        if candidate['smc_shadow']['alignment'] == 'conflict':
+            return
+        if cfg.event_risk in ('elevated', 'critical') or (cfg.require_news_clearance and cfg.event_risk == 'unknown'):
+            return
+        if cfg.tv_required and not tv_recent(primary_db, symbol, 'SHORT', now, cfg):
+            return
+        if abs(time.time()*1000-fut['ts_ms']) > 5000 or fut['spread_bps'] > cfg.max_spread_bps:
+            return
+        if abs(fut['bid']/live-1)*10000 > 30:
+            return
+        candidate, why = use_executable_entry(candidate, fut['bid'], cfg)
+        if candidate is None:
+            return
+        risk_code, flags = entry_quality_veto(candidate, spot_tape, fut_tape)
+        if risk_code:
+            return
+        z = sizing(candidate, cfg)
+        if not z:
+            return
+        tid = hashlib.sha256(f'FLOW_SHADOW:{symbol}:{candidate["strategy"]}:{candidate["bar"]}'.encode()).hexdigest()[:24]
+        last = shadow.execute('SELECT MAX(opened) FROM paper_trades WHERE symbol=?', (symbol,)).fetchone()[0]
+        if last is not None and now-last < cfg.cooldown_minutes*60:
+            return
+        for window, cap in ((86400, cfg.max_daily_alerts), (7*86400, cfg.max_weekly_alerts)):
+            if shadow.execute('SELECT COUNT(*) FROM paper_trades WHERE symbol=? AND opened>=?', (symbol, now-window)).fetchone()[0] >= cap:
+                return
+        if abs(time.time()*1000-fut['ts_ms']) > 5000:
+            return
+        if paper_open(shadow, tid, symbol, candidate, z, int(time.time()), cfg):
+            LOG.info('FLOW_SHADOW_ENTRY symbol=%s id=%s strategy=%s entry=%.4f stop=%.4f target=%.4f risk=%.4f stressRR=%.3f spot_delta=%.3f fut_delta=%.3f no_real_orders=True funding=NOT_MODELED',
+                     symbol, tid, candidate['strategy'], candidate['entry'], candidate['stop'],
+                     candidate['target'], z['risk'], z['stress_net_rr'], spot_tape['delta'], fut_tape['delta'])
+    except Exception:
+        LOG.exception('FLOW_SHADOW_ERROR symbol=%s primary_unchanged=True', symbol)
+    finally:
+        if shadow is not None:
+            shadow.close()
+
+
 def once(cfg,market,db,symbol):
     # Replay paper FIRST: a broken higher-timeframe source must not delay exits.
     now=int(time.time())
     paper_issue=None
+    paper_bars=[]
     if cfg.paper_enabled:
         try:
             paper_bars=paper_replay_bars(market,db,symbol,now)
@@ -1352,6 +1450,11 @@ def once(cfg,market,db,symbol):
     rejected_sides=[]
     s,why=propose(m,spot,fut,spot_tape,fut_tape,funding,oi_delta,cfg,rows,
                   rejection_audit=rejected_sides)
+    # Shadow research is isolated from the original proposal and trade ledger.
+    # Its quote must still be fresh, otherwise it records no virtual fill.
+    if paper_bars:
+        flow_shadow_cycle(cfg, db, symbol, paper_bars, m, rows, spot, fut,
+                          spot_tape, fut_tape, funding, oi_delta, live, rejected_sides)
     state_set(db,'last_complete_scan:'+symbol,now)
     LOG.info('SCAN symbol=%s live=%.2f RSI15=%.1f regime=%s score=%s reason=%s event=%s',
              symbol,live,m['15m']['rsi'],regime(m['1H'],m['4H']),s['score'] if s else '-',why,cfg.event_risk)
