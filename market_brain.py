@@ -4,6 +4,7 @@ Results are hypothetical, exclude funding and are not executed PAPER fills.
 """
 import math
 from statistics import median
+from paper_ops import load_history, save_history, self_test as ops_self_test
 
 MODELS = ('breakout', 'sweep', 'trend_pullback')
 EXITS = {'single_2R': ((2.0, 1.0),),
@@ -149,21 +150,39 @@ def replay(bars, fee=.0006, slippage_bps=3, hold=12, min_stop_bps=50):
     return {f'{m}:{"LONG" if s==1 else "SHORT"}:{e}':summary(rs)
             for (m,s,e),rs in results.items()}
 
-def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, hold=12, min_stop_bps=50):
+def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, hold=12, min_stop_bps=50, db_path=None):
     """Optional audit only. Logs a rolling sample, never sends a trade or blocks existing entries."""
     try:
         if not _last_report.get('self_test_passed'):
             self_test()
+            ops_self_test()
             from market_brain_v2 import self_test as v2_self_test
             v2_self_test()
             _last_report['self_test_passed'] = True
             log.info('MARKET_BRAIN_SELF_TEST PASSED V1 V2')
         bars = bars_from(rows,period_ms,now_ms)
         key = (symbol,tf)
-        history, cache_state = merge_research_bars(_research_history.get(key, []), bars, period_ms)
+        previous = _research_history.get(key)
+        storage = 'PROCESS_MEMORY'
+        if previous is None and db_path and db_path != ':memory:':
+            try:
+                previous = load_history(db_path, symbol, tf)
+                if previous:
+                    # Check restored timestamps, OHLC and size before merging.
+                    previous = bars_from(previous[-RESEARCH_MAX_BARS:], period_ms, previous[-1][0]+period_ms)
+            except Exception as exc:
+                previous = []
+                log.warning('RESEARCH_HISTORY_LOAD_FAILED symbol=%s tf=%s error=%s', symbol, tf, type(exc).__name__)
+        history, cache_state = merge_research_bars(previous or [], bars, period_ms)
         _research_history[key] = history
+        if db_path and db_path != ':memory:' and (_last_report.get(key) != bars[-1][0] or cache_state != 'unchanged'):
+            try:
+                save_history(db_path, symbol, tf, history)
+                storage = 'SQLITE_LEDGER_MOUNT_UNVERIFIED'
+            except Exception as exc:
+                log.warning('RESEARCH_HISTORY_SAVE_FAILED symbol=%s tf=%s error=%s', symbol, tf, type(exc).__name__)
         if _last_report.get(key) == bars[-1][0] and cache_state == 'unchanged': return
-        log.info('MARKET_BRAIN_HISTORY symbol=%s tf=%s fresh_bars=%s history_bars=%s from_ms=%s to_ms=%s state=%s storage=PROCESS_MEMORY', symbol, tf, len(bars), len(history), history[0][0], history[-1][0], cache_state)
+        log.info('MARKET_BRAIN_HISTORY symbol=%s tf=%s fresh_bars=%s history_bars=%s from_ms=%s to_ms=%s state=%s storage=%s', symbol, tf, len(bars), len(history), history[0][0], history[-1][0], cache_state, storage)
         setups,_ = candidates(bars)
         result = replay(bars,fee,slippage_bps,hold,min_stop_bps)
         log.info('MARKET_BRAIN_V1 PAPER_REPLAY_ONLY symbol=%s tf=%s from_ms=%s to_ms=%s bars=%s candidates=%s fee_side=%s slippage_bps_side=%s hold=%s min_stop_bps=%s funding=NOT_MODELED results=%s',
@@ -174,6 +193,10 @@ def log_research(log, symbol, tf, rows, period_ms, now_ms, fee, slippage_bps, ho
         log.info('MARKET_BRAIN_V2 HOLDOUT_ONLY symbol=%s tf=%s bars=%s split_ms=%s train_cohorts=%s test_cohorts=%s selected=%s validation=%s funding=NOT_MODELED status=NO_AUTO_ENABLE',
                  symbol, tf, v2['bars'], v2['split_ms'], v2['train_cohorts'], v2['test_cohorts'],
                  v2['selected_train_only'], v2['validation_candidates'])
+        from market_brain_v2 import paired_horizon_study
+        horizons = (3,6,9,12) if tf == '5m' else tuple(sorted(set((max(1,hold//2),hold,hold*2))))
+        v3 = paired_horizon_study(history, fee, slippage_bps, horizons, min_stop_bps, period_ms)
+        log.info('MARKET_BRAIN_V3 PAIRED_RESEARCH_ONLY symbol=%s tf=%s horizons_bars=%s bars=%s train_cohorts=%s test_cohorts=%s selected=%s validation=%s funding=NOT_MODELED status=NO_AUTO_ENABLE', symbol, tf, horizons, len(history), v3['train_cohorts'], v3['test_cohorts'], v3['selected'], v3['validated'])
         _last_report[key] = bars[-1][0]
     except Exception as exc:
         log.warning('MARKET_BRAIN_V1_SKIP symbol=%s tf=%s reason=%s',symbol,tf,type(exc).__name__)
