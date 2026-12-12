@@ -1,0 +1,21 @@
+name: PAPER rework checks
+on:
+  push:
+    branches: [paper-rework-2026-12-12]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile bot_v9-3.py paper_ops.py market_brain.py market_brain_v2.py
+      - run: python paper_ops.py
+      - run: python market_brain.py
+      - run: python market_brain_v2.py
