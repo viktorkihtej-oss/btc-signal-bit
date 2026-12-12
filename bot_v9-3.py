@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 import requests
 from market_brain import log_research
+from paper_ops import telegram_parts
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -1217,6 +1218,12 @@ def database_boot_report(db, path, existed):
 
 
 def telegram(cfg,text):
+    for part in telegram_parts(text):
+        _telegram_part(cfg,part)
+    return True
+
+
+def _telegram_part(cfg,text):
     if not cfg.token:
         raise RuntimeError('Telegram BOT_TOKEN відсутній (Render → Environment). Токен не додавай у код.')
     if not cfg.chat_id:
@@ -1424,7 +1431,7 @@ def once(cfg,market,db,symbol):
     if os.getenv('MARKET_BRAIN_AUDIT', '1') == '1':
         for tf, hold in (('15m', 16), ('1H', 24)):
             log_research(LOG, symbol, tf, rows[tf], TF[tf]*1000, int(time.time()*1000),
-                         cfg.fee_rate_side, cfg.slippage_bps_side, hold=hold)
+                         cfg.fee_rate_side, cfg.slippage_bps_side, hold=hold, db_path=cfg.db_path)
     m={tf:features(rows[tf]) for tf in ('5m','15m','1H','4H','1D')}
     spot=market.book(symbol,'spot')
     fut=market.book(symbol,'futures')
