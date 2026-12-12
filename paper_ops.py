@@ -1,6 +1,8 @@
 """PAPER-only operational helpers. No exchange or order API."""
 import json
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 def telegram_parts(message):
     # 1800 code points <= 3600 UTF-16 units, plus a short part label.
@@ -14,7 +16,9 @@ def load_history(path, symbol, tf):
     if not path or path == ':memory:':
         return []
     # Use the existing PAPER ledger, not a new file or a guessed mount.
-    with sqlite3.connect(path, timeout=.5) as db:
+    if not Path(path).is_file():
+        raise FileNotFoundError('Existing PAPER ledger required')
+    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS research_history_v3 (symbol TEXT, tf TEXT, bars TEXT NOT NULL, PRIMARY KEY(symbol,tf))')
         row = db.execute('SELECT bars FROM research_history_v3 WHERE symbol=? AND tf=?',(symbol,tf)).fetchone()
         return [tuple(b) for b in json.loads(row[0])] if row else []
@@ -22,7 +26,9 @@ def load_history(path, symbol, tf):
 def save_history(path, symbol, tf, bars):
     if not path or path == ':memory:':
         return
-    with sqlite3.connect(path, timeout=.5) as db:
+    if not Path(path).is_file():
+        raise FileNotFoundError('Existing PAPER ledger required')
+    with closing(sqlite3.connect(path, timeout=.5)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS research_history_v3 (symbol TEXT, tf TEXT, bars TEXT NOT NULL, PRIMARY KEY(symbol,tf))')
         db.execute('INSERT OR REPLACE INTO research_history_v3 VALUES (?,?,?)',(symbol,tf,json.dumps(bars,separators=(',',':'))))
 
