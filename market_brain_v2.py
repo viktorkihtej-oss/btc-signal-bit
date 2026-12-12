@@ -91,6 +91,80 @@ def evaluate(bars,fee=.0006,slip=3,hold=12,min_stop_bps=50):
             'status':'RESEARCH_ONLY_NO_AUTO_ENABLE','funding':'NOT_MODELED',
             'stress_fee_side':fee*1.5,'stress_slippage_bps_side':slip*2+2}
 
+
+def range_sweep_choch(history):
+    """Research proxy: closed sweep followed by closed break of sweep-bar extreme."""
+    if len(history) < 23 or regime(history[:-2]) != 'range':
+        return 0
+    prior = history[-14:-2]
+    _,o,h,l,c = history[-2]
+    _,o2,h2,l2,c2 = history[-1]
+    upper = max(b[2] for b in prior)
+    lower = min(b[3] for b in prior)
+    if l < lower < c and c > o and h <= upper and c2 > h and c2 > o2:
+        return 1
+    if h > upper > c and c < o and l >= lower and c2 < l and c2 < o2:
+        return -1
+    return 0
+
+def aligned_breakout(history, side, period_ms):
+    """Use only UTC-aligned completed 15m and 1h groups from closed 5m bars."""
+    if period_ms != 300000:
+        return False
+    for n in (3,12):
+        group = n * period_ms
+        cutoff = (history[-1][0]+period_ms)//group*group
+        rows = [b for b in history if cutoff-2*group <= b[0] < cutoff]
+        if len(rows) != 2*n or rows[0][0] != cutoff-2*group:
+            return False
+        if side*(rows[-1][4]-rows[n-1][4]) <= 0:
+            return False
+    return True
+
+def paired_horizon_study(bars, fee, slip, horizons, min_stop_bps, period_ms):
+    """All exit variants use the same entries and a common longest non-overlap window.
+    Rolling split is exploratory, NOT proof of out-of-sample live profitability.
+    """
+    horizons = tuple(sorted(set(horizons)))
+    if not horizons or horizons[0] < 1 or horizons[-1] > 96:
+        raise ValueError('invalid horizons')
+    longest = horizons[-1]
+    cut = int(len(bars)*.7)
+    def partition(start,end):
+        normal,stress,allowed = {},{},{}
+        for i in range(max(22,start),end-longest):
+            hist = bars[max(0,i-39):i+1]
+            setups,vol = candidates(hist)
+            fvg = fvg_retest(hist,vol)
+            if fvg: setups['fvg_retest'] = fvg
+            reversal = range_sweep_choch(hist)
+            if reversal: setups['range_sweep_choch'] = reversal
+            side = setups.get('breakout')
+            if side and aligned_breakout(hist,side,period_ms):
+                setups['breakout_htf_aligned'] = side
+            reg = regime(hist)
+            future = bars[i+1:i+1+longest]
+            distance = max(vol*1.5,bars[i][4]*min_stop_bps/10000)
+            if not 0 < distance <= future[0][1]*.1:
+                continue
+            for model,side in setups.items():
+                cohort = (model,side,reg)
+                if i < allowed.get(cohort,0): continue
+                allowed[cohort] = i+longest+1
+                for horizon in horizons:
+                    for exit_name,exits in EXITS.items():
+                        key = f'{model}:{side}:{reg}:{horizon}bars:{exit_name}'
+                        normal.setdefault(key,[]).append(simulate(future[:horizon],side,distance,exits,fee,slip))
+                        stress.setdefault(key,[]).append(simulate(future[:horizon],side,distance,exits,fee*1.5,slip*2+2))
+        return {k:{'normal':summary(v),'stress':summary(stress[k])} for k,v in normal.items()}
+    train = partition(22,cut)
+    test = partition(cut,len(bars))
+    selected = sorted((k for k,v in train.items() if eligible(v,MIN_TRAIN)),key=lambda k:(-train[k]['stress']['avg_r'],k))[:3]
+    return {'train_cohorts':len(train),'test_cohorts':len(test),'selected':selected,
+            'validated':[k for k in selected if eligible(test.get(k),MIN_TEST)],
+            'train':train,'test':test,'status':'NO_AUTO_ENABLE'}
+
+
 def read_csv(path,period_ms):
     if period_ms<=0: raise ValueError('period must be positive')
     bars=[]
@@ -118,7 +192,16 @@ def self_test():
         assert future[0][0]>bars[100][0]
     report=evaluate(bars,hold=6)
     assert set(report['validation_candidates'])<=set(report['selected_train_only'])
-    print('Market Brain V2 self-test passed')
+    v3=paired_horizon_study(bars,.0006,2,(3,6,9,12),50,300000)
+    assert set(v3['validated']) <= set(v3['selected'])
+    for partition in (v3['train'],v3['test']):
+        counts={}
+        for key,row in partition.items():
+            cohort=key.rsplit(':',2)[0]
+            counts.setdefault(cohort,set()).add(row['normal']['n'])
+        assert all(len(v)==1 for v in counts.values())
+    assert range_sweep_choch([(i,100,101,99,100) for i in range(21)]+[(21,100,101,98,100.5),(22,100.5,102,100,101.5)])==1
+    print('Market Brain V2/V3 self-test passed')
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()
